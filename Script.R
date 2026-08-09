@@ -1,64 +1,58 @@
 # ==============================================================================
 # SCRIPT: Social Determinants of Palliative Care Access in Europe
 # DATA SOURCE: Survey of Health, Ageing and Retirement in Europe (SHARE)
-# AUTHORS: Pietro Grassi; Arianna Bellini, MD; Chiara Seghieri, PhD; Daniele Vignoli, PhD
-# LAST UPDATED: March 13, 2026
+# AUTHORS: Pietro Grassi, MD; Arianna Bellini, PhD; Chiara Seghieri, PhD; Daniele Vignoli, PhD
+# TARGET JOURNAL: Health Policy
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 0. ENVIRONMENT SETUP & LIBRARIES
+# 0. ENVIRONMENT SETUP & REPRODUCIBILITY
 # ------------------------------------------------------------------------------
-rm(list=ls())
-gc()
+# Ensure exact reproducibility for multiple imputation and mixed-model optimizers
+set.seed(2026) 
 
-if(!require(pacman)) install.packages("pacman")
+if (!require("pacman")) install.packages("pacman")
 pacman::p_load(
-  tidyverse,    # Data manipulation & visualization
-  haven,        # Import Stata (.dta) files
-  fs,           # File system operations
-  gtsummary,    # Descriptive statistics tables
-  gt,           # Table formatting
-  lme4,         # Multilevel Mixed-Effects Models
-  sjPlot,       # Model visualization (Odds Ratios)
-  performance,  # Model performance metrics (ICC, R2)
-  mice,         # Multiple Imputation by Chained Equations
-  broom.mixed,  # Tidy model summaries
-  mitml         # Tools for multilevel imputation
+  here,         # For reproducible path management
+  tidyverse,    
+  haven,        
+  fs,           
+  gtsummary,    
+  gt,           
+  lme4,         
+  sjPlot,       
+  performance,  
+  mice,         
+  broom.mixed,  
+  mitml,
+  marginaleffects,
+  flextable
 )
 
-# SET WORKING DIRECTORY
-setwd("SHARE Data")
+# Set base path relative to the project root directory using here()
+# Ensure the R project is situated in the root folder containing the data
+data_dir <- here("DatiMulti") 
 
 # ------------------------------------------------------------------------------
-# 1. OUTCOME EXTRACTION: END-OF-LIFE MODULE (XT)
+# 1. OUTCOME EXTRACTION & PRISMA FLOWCHART COUNTERS 
 # ------------------------------------------------------------------------------
-# Objective: Identify the study population (deceased respondents in Waves 7-9)
-# and extract key end-of-life variables (Hospitalization, Palliative Care, Place of Death).
+files_xt <- fs::dir_ls(path = data_dir, regexp = "sharew.*_xt\\.dta$")
+message("Importing End-of-Life (XT) modules...")
 
-files_xt <- fs::dir_ls("Dati", regexp = "sharew.*_xt\\.dta$")
-
-message(">>> Importing End-of-Life (XT) modules...")
-
-df_eol <- map_dfr(files_xt, function(f) {
-  # Extract wave number from filename
+df_eol_raw <- map_dfr(files_xt, function(f) {
   w <- as.numeric(str_extract(f, "(?<=sharew)\\d+"))
-  
-  # Filter for relevant waves (7, 8, 9) containing the specific End-of-Life items
-  if (!is.na(w) && w %in% c(7, 8, 9)) {
+  if (!is.na(w) && w %in% 7:9) {
     d <- read_dta(f)
     
-    # --- Variable Identification ---
-    # Identify variable names which may vary across waves (e.g., xt615 vs xt615_)
-    col_palliative <- names(d)[grepl("xt757", names(d))][1] # Palliative care access
-    col_place      <- names(d)[grepl("xt014", names(d))][1] # Place of death
-    col_cod        <- names(d)[grepl("xt011", names(d))][1] # Cause of death
-    col_pain       <- names(d)[grepl("xt758", names(d))][1] # Pain in the last month
-    col_breath     <- names(d)[grepl("xt760", names(d))][1] # Difficulty breathing in the last month
-    col_mental     <- names(d)[grepl("xt762", names(d))][1] # Depression/anxiety sadness in the last month
-    col_adl        <- names(d)[grepl("xt020", names(d))][1] # Difficulties in ADL in the last month
+    col_palliative <- names(d)[grepl("xt757", names(d))][1] 
+    col_place      <- names(d)[grepl("xt014", names(d))][1] 
+    col_cod        <- names(d)[grepl("xt011", names(d))][1] 
+    col_pain       <- names(d)[grepl("xt758", names(d))][1] 
+    col_breath     <- names(d)[grepl("xt760", names(d))][1] 
+    col_mental     <- names(d)[grepl("xt762", names(d))][1] 
+    col_adl        <- names(d)[grepl("xt020", names(d))][1] 
     
-    # Select and harmonize variables
-    d_sel <- d %>%
+    d %>%
       select(
         mergeid, country,
         any_of("xt757_"), any_of("xt757"),
@@ -69,980 +63,537 @@ df_eol <- map_dfr(files_xt, function(f) {
         raw_breath     = any_of(col_breath),  
         raw_mental     = any_of(col_mental),
         raw_adl        = any_of(col_adl)  
-      ) %>%
+      ) %>% 
       mutate(wave_death = w)
-    
-    return(d_sel)
-  } else { return(tibble()) }
+  } else { tibble() }
 }) %>%
-  # Data Cleaning: Remove Stata labels to prevent type conflicts
   mutate(across(-mergeid, ~as.numeric(haven::zap_labels(.)))) %>%
-  
-  # Missing Value Handling: Convert SHARE-specific negative codes (e.g., -1, -2) to NA
-  # Note: 'mergeid' is excluded to preserve identifier integrity
   mutate(across(-mergeid, ~if_else(. < 0, NA_real_, .))) %>%
-  
   mutate(
-    
-    # --- 2. Palliative Care Access ---
-    # Source: XT757. Coding: 1 = Yes, 5 = No.
     palliative_access = case_when(
       raw_pall_col == 1 ~ 1, 
       raw_pall_col == 5 ~ 0, 
-      TRUE ~ NA_real_),
-    
-    # --- 3. Place of Death ---
+      TRUE ~ NA_real_
+    ),
     place_death_raw = raw_place,
-    
-    # --- 4. Trajectory/Cause of Death ---
     cod_trajectory = case_when(
       raw_cod == 1 ~ "1. Cancer",
-      raw_cod %in% c(2, 3, 4, 5) ~ "2. Organ Failure", # Includes respiratory disease (5)
+      raw_cod %in% 2:5 ~ "2. Organ Failure", 
       TRUE ~ "3. Other" 
     ),
-    # --- 5. Pain ---
-    # Source: XT758. Coding: 1 = Yes, 5 = No.
-    symptom_pain = case_when(
-      raw_pain == 1 ~ 1, 
-      raw_pain == 5 ~ 0, 
-      TRUE ~ NA_real_),
-    
-    # --- 6. Breath ---
-    # Source: XT760. Coding: 1 = Yes, 5 = No.
-    symptom_breath = case_when(
-      raw_breath == 1 ~ 1, 
-      raw_breath == 5 ~ 0, 
-      TRUE ~ NA_real_),
-    
-    # --- 7. Anxiety/Sadness ---
-    # Source: XT762. Coding: 1 = Yes, 5 = No.
-    symptom_mental = case_when(
-      raw_mental == 1 ~ 1, 
-      raw_mental == 5 ~ 0, 
-      TRUE ~ NA_real_),
-    
-    # --- 8. Symptom Dummy ---
-    # Source: XT758, XT760, XT762
-    symptom_dummy = case_when(
-      symptom_pain   == 1 | symptom_breath == 1 | symptom_mental == 1 ~ 1,
-      symptom_pain   == 0 & symptom_breath == 0 & symptom_mental == 0 ~ 0,
-      TRUE ~ NA_real_),
-    
+    symptom_pain   = if_else(raw_pain == 1, 1, if_else(raw_pain == 5, 0, NA_real_)),
+    symptom_breath = if_else(raw_breath == 1, 1, if_else(raw_breath == 5, 0, NA_real_)),
+    symptom_mental = if_else(raw_mental == 1, 1, if_else(raw_mental == 5, 0, NA_real_)),
+    symptom_dummy  = case_when(
+      symptom_pain == 1 | symptom_breath == 1 | symptom_mental == 1 ~ 1,
+      symptom_pain == 0 & symptom_breath == 0 & symptom_mental == 0 ~ 0,
+      TRUE ~ NA_real_
+    ),
     adl_eol = factor(if_else(raw_adl > 0, 1, 0))
   )
 
-# Exclusion Criteria: Remove cases with missing outcome variable
-df_eol <- df_eol %>% 
-  filter(!is.na(palliative_access))
+# PRISMA flowchart extraction
+n_initial <- nrow(df_eol_raw)
+df_eol <- df_eol_raw %>% filter(!is.na(palliative_access))
+n_missing_outcome <- n_initial - nrow(df_eol)
 
-# Exclusion Criteria: Remove cases that do not require PC based on cause of death
-df_eol <- df_eol %>%
-  filter(!is.na(cod_trajectory)) %>%
-  filter(cod_trajectory != "3. Other")
+n_before_cod <- nrow(df_eol)
+df_eol <- df_eol %>% filter(!is.na(cod_trajectory) & cod_trajectory != "3. Other")
+n_excluded_cod <- n_before_cod - nrow(df_eol)
 
+message(sprintf(
+  "PRISMA Flowchart:\nInitial respondents: %d\nMissing outcome: %d\nIncompatible CoD: %d\nEligible for merge: %d",
+  n_initial, n_missing_outcome, n_excluded_cod, nrow(df_eol)
+))
 
 # ------------------------------------------------------------------------------
 # 2. CLINICAL PROFILE RECONSTRUCTION (PH MODULE)
 # ------------------------------------------------------------------------------
-# Objective: Reconstruct the clinical history (comorbidities) using the 
-# Physical Health (PH) module from the last interview performed while alive.
-
-files_ph <- fs::dir_ls("Dati", regexp = "sharew.*_ph\\.dta$")
-message(">>> Importing Physical Health (PH) modules (Waves 6-8)...")
+files_ph <- fs::dir_ls(path = data_dir, regexp = "sharew.*_ph\\.dta$")
+message("Importing Physical Health (PH) modules (Waves 6-8)...")
 
 df_health_raw <- map_dfr(files_ph, function(f) {
   w <- as.numeric(str_extract(f, "(?<=sharew)\\d+"))
-  
-  # Limit import to Waves 6, 7, and 8 to match the temporal window of deaths
-  if (!is.na(w) && w %in% c(6, 7, 8)) {
-    read_dta(f) %>%
-      select(mergeid, matches("ph006"), matches("ph084")) %>%
+  if (!is.na(w) && w %in% 6:8) {
+    read_dta(f) %>% 
+      select(mergeid, matches("ph006"), matches("ph084")) %>% 
       mutate(wave_interview = w)
-  } else {
-    return(tibble())
-  }
+  } else { tibble() }
 })
 
-# Variable Harmonization:
-# Define expected columns to handle questionnaire version changes between waves.
-# Codes: 1=Heart, 2=Stroke, 4=Cancer, 11=Lung, 16=Dementia
-expected_cols <- c(
-  "ph006_1", "ph006d1",   # Heart Attack / Problems
-  "ph006_4", "ph006d4",   # Stroke
-  "ph006_10", "ph006d10", # Cancer
-  "ph006_6", "ph006d6",   # Lung Disease
-  "ph006_16", "ph006d16", # Alzheimer/Dementia
-  "ph006_21", "ph006d21", # Chronic Kidney Disease
-  "ph084_", "ph084"       # Pain
-)
-
-# Initialize missing columns to ensure consistent dataframe structure
-for(col in expected_cols) {
-  if(!col %in% names(df_health_raw)) df_health_raw[[col]] <- NA
-}
+# Standardize expected columns to handle structural changes across waves
+expected_cols <- c("ph006_1", "ph006d1", "ph006_4", "ph006d4", "ph006_10", "ph006d10", 
+                   "ph006_6", "ph006d6", "ph006_16", "ph006d16", "ph006_21", "ph006d21", "ph084_", "ph084")
+for(col in expected_cols) if(!col %in% names(df_health_raw)) df_health_raw[[col]] <- NA
 
 df_health_clean <- df_health_raw %>%
   mutate(across(where(is.labelled), ~as.numeric(zap_labels(.)))) %>% 
   mutate(
-    # --- Comorbidity Definitions ---
-    # Logic: Combine main variables and dummy variables (d-variants) used in different waves
-    has_cancer = case_when(
-      (!is.na(ph006_10) & ph006_10 == 1) | (!is.na(ph006d10) & ph006d10 == 1) ~ 1, 
-      TRUE ~ 0),
-    
-    has_alzheimer = case_when(
-      (!is.na(ph006_16) & ph006_16 == 1) | (!is.na(ph006d16) & ph006d16 == 1) | (!is.na(ph006d12) & ph006d12 == 1) ~ 1, 
-      TRUE ~ 0),
-    
-    has_heart_stroke_lung = case_when(
-      (!is.na(ph006_1) & ph006_1 == 1) | (!is.na(ph006d1) & ph006d1 == 1) ~ 1, 
-      (!is.na(ph006_4) & ph006_4 == 1) | (!is.na(ph006d4) & ph006d4 == 1) ~ 1, 
-      (!is.na(ph006_6) & ph006_6 == 1) | (!is.na(ph006d6) & ph006d6 == 1) ~ 1,
-      (!is.na(ph006d21) & ph006d21 == 1) ~ 1,  
-      TRUE ~ 0),
-    
-    simple_pain = case_when(
-      (!is.na(ph084_) & ph084_ == 1) | (!is.na(ph084) & ph084 == 1) ~ 1,
-      TRUE ~ 0)
+    has_cancer = if_else(coalesce(ph006_10, 0) == 1 | coalesce(ph006d10, 0) == 1, 1, 0),
+    has_alzheimer = if_else(coalesce(ph006_16, 0) == 1 | coalesce(ph006d16, 0) == 1, 1, 0),
+    has_heart_stroke_lung = if_else(
+      coalesce(ph006_1, 0) == 1 | coalesce(ph006d1, 0) == 1 | 
+        coalesce(ph006_4, 0) == 1 | coalesce(ph006d4, 0) == 1 | 
+        coalesce(ph006_6, 0) == 1 | coalesce(ph006d6, 0) == 1 |
+        coalesce(ph006d21, 0) == 1, 1, 0),
+    simple_pain = if_else(coalesce(ph084_, 0) == 1 | coalesce(ph084, 0) == 1, 1, 0)
   ) %>% 
-  # --- TEMPORAL CONSISTENCY CHECK ---
-  # Merge with End-of-Life data to compare interview wave vs. death wave.
-  # We strictly select clinical data from the last interview *prior* to death.
   inner_join(select(df_eol, mergeid, wave_death), by = "mergeid") %>%
   filter(wave_interview < wave_death) %>% 
-  group_by(mergeid) %>%
-  arrange(wave_interview) %>%
-  slice_tail(n = 1) %>% # Keep only the most recent valid interview
+  group_by(mergeid) %>% 
+  arrange(wave_interview) %>% 
+  slice_tail(n = 1) %>% 
   ungroup() %>%
-  select(mergeid, has_cancer, has_alzheimer, has_heart_stroke_lung, simple_pain)
-
-df_health_clean <- df_health_clean %>% 
   select(mergeid, has_alzheimer, has_cancer, has_heart_stroke_lung)
 
 # ------------------------------------------------------------------------------
 # 3. SOCIO-ECONOMIC & CONTEXTUAL DATA EXTRACTION
 # ------------------------------------------------------------------------------
-# Objective: Retrieve socio-economic status (SES) and social support variables.
-# Methodological Note: To establish temporal precedence and minimize reverse causality, 
-# covariates are extracted from the interview wave immediately preceding the respondent's death.
-
-message(">>> Importing SHARE Multiple Imputation datasets (Waves 6-8)...")
-
-# 1. IMPUTED SOCIO-ECONOMIC VARIABLES (gv_imputations)
-# Source: SHARE generated variables for income, wealth, and education (handling item non-response).
-files_gv_imp <- fs::dir_ls("Dati", regexp = "sharew.*_gv_imputations\\.dta$")
+message("Importing SHARE Multiple Imputation datasets (Waves 6-8)...")
+files_gv_imp <- fs::dir_ls(path = data_dir, regexp = "sharew.*_gv_imputations\\.dta$")
 
 df_imputations <- map_dfr(files_gv_imp, function(f) {
   w <- as.numeric(str_extract(f, "(?<=sharew)\\d+"))
-  
-  if (!is.na(w) && w %in% c(6, 7, 8)) {
-    read_dta(f) %>%
+  if (!is.na(w) && w %in% 6:8) {
+    read_dta(f) %>% 
       select(mergeid, implicat, thinc2, hnetw, isced, age, gender) %>% 
       mutate(wave = w)
-  } else { return(tibble()) }
-}) %>%
-  # Filter for the 5 standard imputation sets provided by SHARE
-  filter(implicat >= 1 & implicat <= 5)
-
-# 2. SOCIAL NETWORK & ENVIRONMENTAL VARIABLES (Raw Modules)
-# Helper function to extract specific variables across waves
+  } else { tibble() }
+}) %>% filter(implicat >= 1 & implicat <= 5)
 
 extract_module_var <- function(path, file_pattern, vars_to_keep) {
   files <- fs::dir_ls(path, regexp = file_pattern)
   map_dfr(files, function(f) {
-    w <- as.numeric(stringr::str_extract(basename(f), "(?<=sharew)\\d+"))
-    if (!is.na(w) && w %in% c(6, 7, 8)) {
-      read_dta(f) %>%
-        select(mergeid, any_of(vars_to_keep)) %>%
-        mutate(wave = w)
-    } else {
-      tibble()
-    }
+    w <- as.numeric(str_extract(basename(f), "(?<=sharew)\\d+"))
+    if (!is.na(w) && w %in% 6:8) {
+      read_dta(f) %>% select(mergeid, any_of(vars_to_keep)) %>% mutate(wave = w)
+    } else { tibble() }
   })
 }
 
-message(">>> Extracting social and environmental context (Waves 6-8)...")
+df_iv <- extract_module_var(data_dir, "sharew.*_iv\\.dta$", c("iv009_")) 
+df_dn <- extract_module_var(data_dir, "sharew.*_dn\\.dta$", c("dn014_"))           
+df_hh <- extract_module_var(data_dir, "sharew.*_cv_r\\.dta$", c("hhsize"))
 
-df_iv <- extract_module_var(path = "Dati", file_pattern = "sharew.*_iv\\.dta$", vars_to_keep = c("iv009_")) # Area of residence
-df_dn <- extract_module_var("Dati", "sharew.*_dn\\.dta$", c("dn014_"))            # Household composition 
-
-# HOUSEHOLD SIZE
-files_hh <- fs::dir_ls("Dati", regexp = "sharew.*_cv_r\\.dta$")
-
-df_hh <- map_dfr(files_hh, function(f) {
-  w <- as.numeric(str_extract(f, "(?<=sharew)\\d+"))
-  
-  # Limit import to Waves 6, 7, and 8 to match the temporal window of deaths
-  if (!is.na(w) && w %in% c(6, 7, 8)) {
-    read_dta(f) %>%
-      select(mergeid, matches("hhsize")) %>%
-      mutate(wave = w)
-  } else {
-    return(tibble())
-  }
-})
-
-# 3. DATA LINKAGE AND HARMONIZATION
-df_context_raw <- df_iv %>%
+df_context_clean <- df_iv %>%
   full_join(df_dn, by = c("mergeid", "wave")) %>% 
-  full_join(df_hh, by = c("mergeid", "wave")) 
-
-
-df_context_clean <- df_context_raw %>%
-  # Data Cleaning: Recode SHARE negative values (missing/refusal) to NA
+  full_join(df_hh, by = c("mergeid", "wave")) %>%
   mutate(
     across(c(iv009_, dn014_, hhsize), ~ ifelse(. < 0, NA, .)),    
     area_clean = iv009_, 
-    partnerinhh = case_when(dn014_ == 1 ~ 1, TRUE ~ 0)
+    partnerinhh = if_else(dn014_ == 1, 1, 0)
   ) %>%
-  
-  # --- TEMPORAL LINKAGE ---
-  # Link context data to the End-of-Life dataset.
-  # Filter: Keep only the last valid observation recorded *before* the death wave.
   inner_join(select(df_eol, mergeid, wave_death), by = "mergeid") %>%
   filter(wave < wave_death) %>% 
-  group_by(mergeid) %>%
-  arrange(wave) %>%
+  group_by(mergeid) %>% 
+  arrange(wave) %>% 
   slice_tail(n = 1) %>% 
   ungroup() %>%
-  select(mergeid, area_clean, partnerinhh, hhsize) 
-
-# ------------------------------------------------------------------------------
-# 3b. MACRO-LEVEL INDICATORS: PALLIATIVE CARE SPECIALISED SERVICES (EAPC ATLAS)
-# ------------------------------------------------------------------------------
-# Source: Garralda et al. (2025) - EAPC Atlas.
-# Indicator: Total Specialized Palliative Care (SPC) Services per 100,000 inhabitants.
-# (Includes: Home Care Teams, Hospital Support Teams, Inpatient Hospices).
-
-# Note: Country names must align with SHARE numbering system
-df_pc_coverage <- tibble(
-  country_name = c("Austria", "Germany", "Sweden", "Netherlands", "Spain", "Italy",
-                   "France", "Denmark", "Greece", "Switzerland", "Belgium", "Israel",
-                   "Czech Republic", "Poland",  "Luxembourg", "Hungary",
-                   "Portugal", "Slovenia", "Estonia", "Croatia", "Lithuania", "Bulgaria",
-                   "Cyprus", "Finland", "Latvia", "Malta", "Romania", "Slovakia"),
-  pc_coverage = c(3.68, 1.13, 1.90, 1.85, 0.96, 1.00, 0.90, 1.06, 0.04, 2.10, 1.54, 1.16, 1.68, 1.42,
-                  1.50, 0.96, 1.42, 0.47, 0.22, 1.06, 2.51, 0.39, 0.97, 1.52, 0.96, 0.72, 0.56, 0.64), 
-  ics= c(34, 43, 19, 51, 35, 36, 33, 36, 17, 40, 38, 20, 36, 35, 17, 25, 25, 15, 8, 8, 19, 8, 10, 13, 10, 11, 21, 10),
-  gds = c(3.821, 3.923, 3.679, 3.885, 3.286, 3.607, 3.607, 3.429, 2.393, 3.679, 3.464, 3.214, 3.107, 3.179, 3.393, 3.179, 3.357, 2.821, 2.179, 2.679, 3.036, 1.929, 1.964, 3.071, 2.577, 2.821, 2.750, 2.714)
-) %>%
-  mutate(
-    pc_coverage_score = as.numeric(scale(pc_coverage)),
-    ics_score = as.numeric(scale(ics)),
-    gds_score = as.numeric(scale(gds)) 
-  )
-
-# ICS Categorization
-df_pc_coverage <- df_pc_coverage %>%
-  mutate(
-    ics_cat = case_when(
-      ics > 39 ~ "High",
-      ics > 30 ~ "Intermediate",
-      ics > 13 ~ "Low",
-      TRUE     ~ "Very Low"
-    ),
-    ics_cat = relevel(
-      factor(
-        ics_cat,
-        levels = c("Very Low", "Low", "Intermediate", "High")
-      ),
-      ref = "Very Low"
-    )
-  )
-
-# GDS Categorization
-df_pc_coverage <- df_pc_coverage %>%
-  mutate(
-    gds_cat = case_when(
-      gds > 3.240 ~ "Advanced",
-      gds > 2.465 ~ "Established",
-      gds > 1.740 ~ "Progressing",
-      TRUE     ~ "Emerging"
-    ),
-    gds_cat = relevel(
-      factor(
-        gds_cat,
-        levels = c("Advanced", "Established", "Progressing")
-      ),
-      ref = "Progressing"
-    )
-  ) 
-# Note: The 'Emerging' category is omitted because no countries in the analytical sample meet this criteria.
+  select(mergeid, area_clean, partnerinhh, hhsize)
 
 # ------------------------------------------------------------------------------
 # 4. DATA INTEGRATION AND VARIABLE DEFINITION
 # ------------------------------------------------------------------------------
-message(">>> Merging Micro-level and Macro-level datasets...")
-
-# --- A. COUNTRY IDENTIFIER MAPPING ---
-# Decoding SHARE numeric country codes to standardized country names.
 df_country_map <- tibble(
-  country = c(
-    11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 
-    23, 25, 28, 29, 31, 32, 33, 34, 
-    35, 47, 48, 51, 53, 55, 57, 59, 61, 63
-  ),
-  country_name = c(
-    "Austria", "Germany", "Sweden", "Netherlands", "Spain", "Italy", "France", "Denmark", "Greece", "Switzerland",
-    "Belgium", "Israel", "Czech Republic", "Poland", "Luxembourg", "Hungary", "Portugal", "Slovenia",
-    "Estonia", "Croatia", "Lithuania", "Bulgaria", "Cyprus", "Finland", "Latvia", "Malta", "Romania", "Slovakia"
-  )
-) %>% distinct(country, .keep_all = TRUE)
+  country = c(11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 23, 25, 28, 29, 31, 32, 33, 34, 35, 47, 48, 51, 53, 55, 57, 59, 61, 63),
+  country_name = c("Austria", "Germany", "Sweden", "Netherlands", "Spain", "Italy", "France", "Denmark", "Greece", "Switzerland", "Belgium", "Israel", "Czech Republic", "Poland", "Luxembourg", "Hungary", "Portugal", "Slovenia", "Estonia", "Croatia", "Lithuania", "Bulgaria", "Cyprus", "Finland", "Latvia", "Malta", "Romania", "Slovakia")
+)
 
-# 1. STATIC MERGE
-# Combine End-of-Life outcome data with Clinical History and Socio-Environmental Context.
-df_static_combined <- df_eol %>%
-  left_join(df_health_clean, by = "mergeid") %>%
-  left_join(df_context_clean, by = "mergeid") %>%
-  left_join(df_country_map, by = "country") %>%
-  # Append Macro-level PC indicators based on country name
-  left_join(df_pc_coverage, by = "country_name")
-
-
-# 2. IMPUTATION MERGE
-# Link the appropriate imputation wave (matching the last interview wave) to the static data.
+# Extract terminal observations for longitudinal variables
 last_wave_imp <- df_imputations %>%
   inner_join(select(df_eol, mergeid, wave_death), by = "mergeid") %>%
   filter(wave < wave_death) %>% 
-  group_by(mergeid) %>%
-  summarise(max_wave = max(wave))
+  group_by(mergeid) %>% 
+  summarise(max_wave = max(wave), .groups = 'drop')
 
-df_imputations_last <- df_imputations %>%
-  inner_join(last_wave_imp, by = c("mergeid", "wave" = "max_wave"))
-
-# 3. FINAL DATASET CONSTRUCTION
-df_final_expanded <- df_static_combined %>%
-  left_join(df_imputations_last, by = "mergeid") %>%
-  # Ensure only valid imputation replicates (1-5) are retained
-  filter(!is.na(implicat))
-
-# --- VARIABLE OPERATIONALIZATION ---
-
-df_analysis <- df_final_expanded %>%
-  group_by(country) %>% 
-  mutate(
-    income_tertile = ntile(thinc2, 3),
-    wealth_tertile = ntile(hnetw, 3)
+df_analysis <- df_eol %>%
+  left_join(df_health_clean, by = "mergeid") %>%
+  left_join(df_context_clean, by = "mergeid") %>%
+  left_join(df_country_map, by = "country") %>%
+  left_join(
+    df_imputations %>% inner_join(last_wave_imp, by = c("mergeid", "wave" = "max_wave")),
+    by = "mergeid"
   ) %>%
+  filter(!is.na(implicat)) %>%
+  group_by(country) %>% 
+  mutate(income_tertile = ntile(thinc2, 3), wealth_tertile = ntile(hnetw, 3)) %>%
   ungroup() %>%
   mutate(
-    
-    # --- Covariate Definitions ---
     age = as.numeric(age),
     female = factor(if_else(gender == 2, "Female", "Male"), levels = c("Male", "Female")),
     wave_death_factor = factor(wave_death),
     country_lab = factor(country_name), 
     has_partner = factor(if_else(partnerinhh == 1, "Yes", "No")),
-    
-    # Socio-economic Status (Education & Wealth/Income Tertiles)
     education = factor(case_when(
       isced <= 2 ~ "Low", isced <= 4 ~ "Medium", isced >= 5 ~ "High"
     ), levels = c("Low", "Medium", "High")),
-    
     income_group = factor(case_when(
       income_tertile == 1 ~ "Low", income_tertile == 2 ~ "Medium", income_tertile == 3 ~ "High"
     ), levels = c("Low", "Medium", "High")),
-    
     wealth_group = factor(case_when(
       wealth_tertile == 1 ~ "Low", wealth_tertile == 2 ~ "Medium", wealth_tertile == 3 ~ "High"
     ), levels = c("Low", "Medium", "High")),
-    
-    # Urbanicity
     living_area = factor(case_when(
-      area_clean %in% c(1, 2) ~ "Urban/City",
-      area_clean %in% c(3, 4) ~ "Town",
-      area_clean == 5 ~ "Rural",
+      area_clean %in% 1:2 ~ "Urban/City", 
+      area_clean %in% 3:4 ~ "Town", 
+      area_clean == 5 ~ "Rural", 
       is.na(area_clean) ~ "Missing"
     ), levels = c("Urban/City", "Town", "Rural", "Missing")),
+    symptom_dummy = factor(symptom_dummy, levels = c(0, 1), labels = c("No", "Yes")),
+    disease_trajectory = factor(cod_trajectory, levels = c("1. Cancer", "2. Organ Failure")),
     
-    # --- Symptom Dummy as Factor ---
-    symptom_dummy = factor(symptom_dummy,
-                           levels = c(0, 1),
-                           labels = c("No", "Yes")),
+    # Exclude stroke from Organ Failure (R2 Minor 3)
+    disease_trajectory_no_stroke = factor(case_when(
+      raw_cod == 1 ~ "1. Cancer",
+      raw_cod %in% c(2, 4, 5) ~ "2. Organ Failure",
+      TRUE ~ NA_character_
+    ), levels = c("1. Cancer", "2. Organ Failure")),
     
-    # --- Cause of Death ---
-    disease_trajectory = factor(cod_trajectory,
-                                levels = c("1. Cancer",
-                                           "2. Organ Failure")),
-    
-    # --- Outcome Variable ---
-    palliative_access = factor(palliative_access,
-                               levels = c(0, 1),
-                               labels = c("No Access", "Access"))
-  )
-
-cols_to_drop <- c(
-  "raw_pall_col",
-  "raw_place",
-  "raw_cod",
-  "raw_pain",
-  "raw_breath",
-  "raw_mental",
-  "raw_adl",
-  "place_death_raw",
-  "symptom_pain",
-  "symptom_breath",
-  "symptom_mental",
-  "has_alzheimer",
-  "has_cancer",
-  "has_heart_stroke_lung"
-)
-
-df_analysis <- df_analysis %>%
-  select(-all_of(cols_to_drop))
-
-df_analysis <- df_analysis %>%
-  mutate(
-    welfare_group = case_when(
+    # Alternative trajectory based on lifetime PH diagnoses (Sensitivity Analysis)
+    disease_trajectory_sens = factor(case_when(
+      has_cancer == 1 ~ "1. Cancer",
+      has_heart_stroke_lung == 1 ~ "2. Organ Failure",
+      TRUE ~ NA_character_
+    ), levels = c("1. Cancer", "2. Organ Failure")),
+    palliative_access = factor(palliative_access, levels = c(0, 1), labels = c("No Access", "Access")),
+    welfare_group = factor(case_when(
       country %in% c(13, 18, 55, 14) ~ "Nordic", 
       country %in% c(11, 12, 17, 20, 23, 31, 25) ~ "Continental", 
       country %in% c(15, 16, 19, 33, 53, 59) ~ "Southern", 
       country %in% c(28, 29, 34, 35, 47, 48, 32, 51, 57, 61, 63) ~ "Eastern",
       TRUE ~ NA_character_ 
-    )
+    ), levels = c("Nordic", "Continental", "Southern", "Eastern"))
   ) %>%
-  filter(!is.na(welfare_group)) %>%
-  mutate(welfare_group = factor(welfare_group, levels = c("Nordic", "Continental", "Southern", "Eastern")))
+  filter(country != 25) # Exclude Israel
 
-df_analysis <- df_analysis %>%
-  filter(country != 25) # Exclude Israel for European focus
-
-# EXPORT PROCESSED DATA
-write_csv(df_analysis, "share_palliative_analysis_data.csv")
-message(">>> Processed analytical dataset exported successfully.")
+message("Final Analytic Sample (implicat 1): ", nrow(filter(df_analysis, implicat == 1)))
 
 # ------------------------------------------------------------------------------
-# 5. DESCRIPTIVE STATISTICS (TABLE 1)
+# 5. DESCRIPTIVE STATISTICS
 # ------------------------------------------------------------------------------
-message(">>> Generating Descriptive Characteristics Table...")
-
-# Note: For descriptive purposes, statistics are derived from the first imputation set (m=1).
-# Statistical inference in subsequent models will utilize Rubin's rules on pooled data.
-
 table1 <- df_analysis %>%
   filter(implicat == 1) %>%
-  select(
-    palliative_access,  
-    welfare_group, hhsize,         
-    living_area, income_group, wealth_group,
-    age, female, education, disease_trajectory, adl_eol, symptom_dummy  
-  ) %>%
+  select(palliative_access, welfare_group, hhsize, living_area, wealth_group, 
+         age, female, education, disease_trajectory, adl_eol, symptom_dummy) %>%
   mutate(across(where(is.factor), droplevels)) %>% 
   tbl_summary(
     by = palliative_access,
-    type = list(
-      age ~ "continuous",
-      hhsize ~ "continuous"
-    ),
-    statistic = list(
-      all_continuous() ~ "{mean} ({sd})",
-      all_categorical() ~ "{n} ({p}%)"
-    ),
+    type = list(age ~ "continuous", hhsize ~ "continuous"),
+    statistic = list(all_continuous() ~ "{mean} ({sd})", all_categorical() ~ "{n} ({p}%)"),
     digits = all_continuous() ~ 1,
-    label = list(
-      living_area ~ "Area of Residence",
-      income_group ~ "Income Tertile",
-      wealth_group ~ "Net Wealth Tertile",
-      adl_eol ~ "Difficulties in ADL at EoL",
-      age ~ "Age at Death",
-      female ~ "Gender",
-      education ~ "Education Level",
-      disease_trajectory ~ "Cause of Death",
-      symptom_dummy ~ "Symptom at EoL",
-      welfare_group ~ "Welfare Group",
-      hhsize ~ "Household Size"
-    ),
     missing = "no" 
   ) %>%
   add_overall() %>% 
-  add_p() %>%       
-  bold_labels() %>%
-  modify_header(label = "**Variable**") %>%
-  modify_caption("**Table 1. Descriptive Characteristics of the Deceased Population by Access to PC**")
+  add_p() %>% 
+  bold_labels()
 
-# Output Table
-print(table1)
-
-# Save high-resolution image for publication
 table1 %>%
   as_gt() %>%
-  gtsave(filename = "Table1.png", path = getwd())
-
+  gtsave(here("Revision", "Table1.docx"))
 
 # ------------------------------------------------------------------------------
-# 6. HYBRID IMPUTATION STRATEGY (SPLIT-APPLY-COMBINE APPROACH)
+# 6. HYBRID MULTIPLE IMPUTATION STRATEGY
 # ------------------------------------------------------------------------------
-# Methodological Rationale: 
-# The SHARE dataset provides 5 pre-imputed replicates (m=1...5) for SES variables.
-# However, our specific outcome variables (e.g., 'living_area', 'hospital_user') 
-# contain missing values. To preserve the variance structure of the original 
-# SHARE imputations, we adopt a "Split-Apply-Combine" strategy:
-# 1. Split the data into the 5 original replicates.
-# 2. Apply MICE (Predictive Mean Matching) separately to each replicate to fill our specific missing data.
-# 3. Combine the results into a single 'mids' object for pooled analysis.
+vars_for_model <- c("mergeid", "implicat", "palliative_access", "education", 
+                    "living_area", "adl_eol", "symptom_dummy", "hhsize", "wealth_group",
+                    "age", "female", "wave_death_factor", "disease_trajectory", 
+                    "disease_trajectory_no_stroke", "disease_trajectory_sens", 
+                    "welfare_group", "country_lab" ) 
 
-message(">>> Setting up Direct Imputation Strategy...")
-
-# 1. VARIABLE SELECTION AND PRE-PROCESSING
-vars_for_model <- c("mergeid", "implicat", "palliative_access", 
-                    "education", "income_group", "living_area", 
-                    "adl_eol", "symptom_dummy", 
-                    "hhsize", "wealth_group",
-                    "age", "female", "wave_death_factor",
-                    "disease_trajectory", "welfare_group", "country_lab" ) 
-
-# Dataset preparation
 data_base <- df_analysis %>%
-  select(all_of(vars_for_model)) %>%
+  select(all_of(vars_for_model)) %>% 
   filter(!is.na(palliative_access)) %>%
-  # Critical Formatting: Convert all character vectors to factors.
-  # This prevents internal S3 method dispatch errors within the MICE algorithm.
-  mutate(across(where(is.character), as.factor)) %>%
-  mutate(implicat = as.numeric(implicat))
+  mutate(across(where(is.character), as.factor), implicat = as.numeric(implicat))
 
-# 2. SAMPLE BALANCING
-# Objective: Ensure a "rectangular" dataset where every respondent is present 
-# in all 5 SHARE imputation replicates. This is requisite for valid pooling.
-valid_ids <- data_base %>%
-  count(mergeid) %>%
-  filter(n == 5) %>%
-  pull(mergeid)
+valid_ids <- data_base %>% count(mergeid) %>% filter(n == 5) %>% pull(mergeid)
+df_clean <- data_base %>% filter(mergeid %in% valid_ids) %>% arrange(implicat, mergeid) 
 
-df_clean <- data_base %>%
-  filter(mergeid %in% valid_ids) %>%
-  # Strict ordering is required for the subsequent 'mids' object reconstruction
-  arrange(implicat, mergeid) 
-
-message(paste("Subjects retained for imputation (Complete Replicates):", length(valid_ids)))
-
-# 3. SPLIT PHASE
-# Decompose the dataset into a list of 5 independent dataframes.
 imp_list_raw <- split(df_clean, df_clean$implicat)
 
-message(">>> Initiating secondary imputation on separated replicates (1-5)...")
-
-# 4. APPLY PHASE (IMPUTATION LOOP)
-# Apply MICE to each replicate individually. 
-# We use Single Imputation (m=1) inside the loop because we are creating 
-# one completed dataset for each of the 5 existing SHARE replicates.
-
 imp_list_filled <- lapply(imp_list_raw, function(d_sub) {
-  
-  # A. Matrix Setup
   dummy_run <- mice(d_sub, maxit = 0, printFlag = FALSE)
   pred <- dummy_run$predictorMatrix
   meth <- dummy_run$method
   
-  # B. Predictor Exclusion
-  # Identifiers and stratification variables must not be used as predictors.
-  vars_ignore <- c("mergeid", "implicat")
-  pred[, vars_ignore] <- 0
-  pred[vars_ignore, ] <- 0
+  pred[, c("mergeid", "implicat")] <- 0
+  pred[c("mergeid", "implicat"), ] <- 0
   
-  # C. Method Specification: Predictive Mean Matching (PMM)
-  meth["adl_eol"]     <- "pmm"
+  meth["adl_eol"] <- "pmm"
   meth["symptom_dummy"] <- "pmm"
   
-  # D. Execution
-  imp_single <- mice(d_sub, 
-                     m = 1,              # Single pass per replicate
-                     maxit = 5,          # Iterations for convergence
-                     method = meth, 
-                     predictorMatrix = pred, 
-                     printFlag = FALSE,
-                     seed = 123)
-  
-  return(complete(imp_single))
+  imp_single <- mice(d_sub, m = 1, maxit = 5, method = meth, predictorMatrix = pred, printFlag = FALSE, seed = 123)
+  complete(imp_single)
 })
 
-message(">>> Secondary imputation completed successfully across all replicates.")
-
-
-# 5. COMBINE PHASE (RECONSTRUCTION)
-# Reassemble the 5 completed datasets into a 'mids' (Multiple Imputation Data Set) object
-# compatible with Rubin's Rules pooling functions.
-
-message(">>> Reconstructing 'mids' object for pooled analysis...")
-
-# A. Create the "Original" Template (Imputation 0)
-df_imp0 <- imp_list_raw[[1]] %>%
-  mutate(.imp = 0) %>%
-  select(-implicat) 
-
-# B. Process Imputed Replicates (1-5)
+df_imp0 <- imp_list_raw[[1]] %>% mutate(.imp = 0) %>% select(-implicat) 
 df_filled_list <- lapply(seq_along(imp_list_filled), function(i) {
-  imp_list_filled[[i]] %>%
-    mutate(.imp = i) %>%
-    select(-implicat)
+  imp_list_filled[[i]] %>% mutate(.imp = i) %>% select(-implicat)
 })
-df_filled_all <- bind_rows(df_filled_list)
 
-# C. Final Assembly
-data_long_final <- bind_rows(df_imp0, df_filled_all) %>%
-  arrange(.imp, mergeid) %>%   # Crucial sorting: By Imputation, then by ID
-  group_by(.imp) %>%
-  mutate(.id = 1:n()) %>%      # Generate row identifiers
+data_long_final <- bind_rows(df_imp0, bind_rows(df_filled_list)) %>%
+  arrange(.imp, mergeid) %>% 
+  group_by(.imp) %>% 
+  mutate(.id = row_number()) %>% 
   ungroup() %>%
   select(.imp, .id, everything()) %>% 
-  as.data.frame()              # Force pure data.frame class (removes tibble attributes)
+  as.data.frame()              
 
-# D. Object Conversion
 imp_data <- as.mids(data_long_final, .imp = ".imp", .id = ".id")
 
-message(">>> MICE Object 'imp_data' successfully created.")
-message(paste("Final Object Class:", class(imp_data)))
+# ------------------------------------------------------------------------------
+# 7. POOLED MULTILEVEL LOGISTIC REGRESSION MODELS (GLMM)
+# ------------------------------------------------------------------------------
+glmer_opts <- glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5))
+
+# Model 1: Null Model
+fit_m1_imp <- with(imp_data, glmer(palliative_access ~ 1 + (1 | country_lab), family = binomial, control = glmer_opts))
+
+# Model 2: Social & Demographic Factors
+fit_m2_imp <- with(imp_data, glmer(palliative_access ~ I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor + (1 | country_lab), family = binomial, control = glmer_opts))
+
+# Model 3: Clinical Need Factors Included
+fit_m3_imp <- with(imp_data, glmer(palliative_access ~ disease_trajectory + adl_eol + symptom_dummy + I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor + (1 | country_lab), family = binomial, control = glmer_opts))
+
+# Model 4: Fully Adjusted Model (Inclusion of Macro Context)
+fit_m4_imp <- with(imp_data, glmer(palliative_access ~ welfare_group + disease_trajectory + adl_eol + symptom_dummy + I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor + (1 | country_lab), family = binomial, control = glmer_opts))
+
+# Sensitivity: Trajectory from lifetime diagnoses
+fit_sens_imp <- with(imp_data, glmer(palliative_access ~ disease_trajectory_sens + adl_eol + symptom_dummy + welfare_group + I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor + (1 | country_lab), family = binomial, control = glmer_opts))
+
+# Interaction Analysis
+fit_interact_imp <- with(imp_data, glmer(palliative_access ~ disease_trajectory * symptom_dummy + adl_eol + welfare_group + I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor + (1 | country_lab), family = binomial, control = glmer_opts))
+
+# Sensitivity: Excluding Wave 9 (Covid-19 period, R2 Minor 1)
+imp_data_no_covid <- as.mids(subset(data_long_final, wave_death_factor != "9"), .imp = ".imp", .id = ".id")
+fit_m4_no_covid <- with(imp_data_no_covid, glmer(palliative_access ~ welfare_group + disease_trajectory + adl_eol + symptom_dummy + I(age/10) + female + hhsize + education + wealth_group + living_area + (1 | country_lab), family = binomial, control = glmer_opts))
+
+# Sensitivity: Excluding Stroke from Organ Failure (R2 Minor 3)
+fit_m4_no_stroke <- with(imp_data, glmer(palliative_access ~ welfare_group + disease_trajectory_no_stroke + adl_eol + symptom_dummy + I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor + (1 | country_lab), family = binomial, control = glmer_opts))
 
 
 # ------------------------------------------------------------------------------
-# 7. POOLED MULTILEVEL LOGISTIC REGRESSION MODELS
+# 7.1. FORMAL TEST FOR WELFARE REGIMES (R2, Major 2)
 # ------------------------------------------------------------------------------
-# Analytic Strategy:
-# We employ a stepwise modeling approach to disentangle individual and contextual determinants.
-# - Model 0 (Null): Unconditional model to assess between-country variance (ICC).
-# - Model 1 (Micro): Adjusts for individual sociodemographic and clinical characteristics.
-# - Model 2 (Contextual): Adds macro-regional Welfare Regimes and micro-environmental factors.
-# - Model 3 (Interaction): Investigates effect modification (Symptom Burden x Cause of Death).
+message("Performing D1 Likelihood Ratio Test for Welfare Regimes...")
 
-message(">>> Initiating Multilevel Modeling on Imputed Data (Rubin's Rules)...")
+# Fallback to native mice::D1() if mitml encounters structural issues
+lrt_welfare <- tryCatch({
+  mitml::testModels(fit_m4_imp$analyses, fit_m3_imp$analyses, method = "D1")
+}, error = function(e) {
+  mice::D1(fit_m4_imp, fit_m3_imp)
+})
 
-# Optimization Control:
-# Use 'bobyqa' optimizer with increased functional evaluations (2e5) to ensure 
-# convergence for complex binomial mixed-effects models.
-glmer_opts_robust <- glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5))
+capture.output(print(lrt_welfare), file = here("Revision", "LRT_Welfare_Regimes_D1.txt"))
+
 
 # ------------------------------------------------------------------------------
-# A. DIAGNOSTIC BASELINE: NULL MODEL (INTERCEPT-ONLY)
+# 7.2. EXPLORATORY ANALYSIS: MISSING AREA OF RESIDENCE (R2, Major 4)
 # ------------------------------------------------------------------------------
-# Objective: Quantify the proportion of variance attributable to the country level (ICC)
-# and formally test the necessity of a multilevel structure via Likelihood Ratio Test (LRT).
+missing_area_dist <- df_analysis %>%
+  filter(implicat == 1) %>%
+  group_by(country_lab) %>%
+  summarise(
+    total = n(),
+    missing_area = sum(living_area == "Missing", na.rm = TRUE),
+    prop_missing = missing_area / total
+  ) %>%
+  arrange(desc(prop_missing))
 
-message(">>> Running Baseline Null Model (Model 0)...")
+write_csv(missing_area_dist, here("Revision", "Missing_Area_by_Country.csv"))
 
-# Note: For the LRT and initial ICC, we utilize the first completed dataset (m=1).
-# The clustering structure (Country) is constant across imputations.
-df_m0_check <- complete(imp_data, 1) 
 
-# 1. Random Intercept Model
-m0_null <- glmer(
-  palliative_access ~ 1 + (1 | country_lab), 
-  data = df_m0_check, 
-  family = binomial,
-  control = glmer_opts_robust
+# ------------------------------------------------------------------------------
+# 8. STRATIFIED ANALYSIS BY AGE GROUP (<65 vs >=65)
+# ------------------------------------------------------------------------------
+imp_data_under65 <- as.mids(subset(data_long_final, age < 65), .imp = ".imp", .id = ".id")
+imp_data_over65  <- as.mids(subset(data_long_final, age >= 65), .imp = ".imp", .id = ".id")
+
+# Computed via standard GLM due to cluster variance collapsing in smaller strata
+fit_sub_under65 <- with(imp_data_under65, glm(palliative_access ~ disease_trajectory + adl_eol + symptom_dummy + welfare_group + I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor, family = binomial))
+
+fit_sub_over65 <- with(imp_data_over65, glmer(palliative_access ~ disease_trajectory + adl_eol + symptom_dummy + welfare_group + I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor + (1 | country_lab), family = binomial, control = glmer_opts))
+
+
+# ------------------------------------------------------------------------------
+# 9. EXTRACTING RANDOM EFFECTS (BLUPs)
+# ------------------------------------------------------------------------------
+m4_base <- glmer(
+  palliative_access ~ welfare_group + disease_trajectory + adl_eol + symptom_dummy + 
+    I(age/10) + female + hhsize + education + wealth_group + living_area + wave_death_factor + 
+    (1 | country_lab), 
+  data = complete(imp_data, 1), family = binomial, control = glmer_opts
 )
 
-# 2. Fixed Effects Logistic Model (Comparison)
-m0_fixed <- glm(
-  palliative_access ~ 1, 
-  data = df_m0_check, 
-  family = binomial
+re_country <- ranef(m4_base)$country_lab %>% rownames_to_column("country")
+write_csv(re_country, here("Revision", "Appendix_Country_Random_Effects.csv"))
+
+
+# ------------------------------------------------------------------------------
+# 10. AVERAGE MARGINAL EFFECTS (AME)
+# ------------------------------------------------------------------------------
+ames_m4 <- avg_slopes(
+  m4_base, 
+  variables = c("disease_trajectory", "symptom_dummy", "welfare_group", "wealth_group"),
+  re.form = NA
 )
+write_csv(as.data.frame(ames_m4), here("Revision", "Average_Marginal_Effects_Table.csv"))
 
-# 3. Likelihood Ratio Test (LRT)
-lrt_test <- anova(m0_null, m0_fixed)
-
-message(">>> Likelihood Ratio Test for Country Clustering (LRT):")
-print(lrt_test)
-
-# 4. Intraclass Correlation Coefficient (ICC)
-icc0 <- performance::icc(m0_null)$ICC_adjusted
-message(paste(">>> Baseline Intraclass Correlation Coefficient (ICC):", round(icc0, 4)))
 
 # ------------------------------------------------------------------------------
-# B. MODEL 1: INDIVIDUAL DETERMINANTS (MICRO-LEVEL)
+# 11. EXPORTING REGRESSION TABLES AND VARIANCE COMPONENTS
 # ------------------------------------------------------------------------------
-
-fit_m1_imp <- with(imp_data, 
-                   glmer(palliative_access ~ 
-                           # Clinical Factors
-                           disease_trajectory + adl_eol + symptom_dummy + 
-                           # Sociodemographic Factors
-                           I(age/10) + female + hhsize + education + living_area + income_group + wealth_group +
-                           # Temporal Control
-                           wave_death_factor + 
-                           # Random Intercept
-                           (1 | country_lab), 
-                         family = binomial,
-                         control = glmer_opts_robust)
-)
-
-# ------------------------------------------------------------------------------
-# C. MODEL 2: SOCIO-ECONOMIC & WELFARE REGIMES (FULL MODEL)
-# ------------------------------------------------------------------------------
-
-fit_m2_imp <- with(imp_data, 
-                   glmer(palliative_access ~ 
-                           # Contextual & SES Factors
-                           welfare_group +
-                           # Micro-level Controls (from Model 1)
-                           disease_trajectory + adl_eol + symptom_dummy + 
-                           I(age/10) + female + hhsize + education + living_area + income_group + wealth_group + wave_death_factor +
-                           # Random Intercept
-                           (1 | country_lab), 
-                         family = binomial,
-                         control = glmer_opts_robust)
-)
-
-# ------------------------------------------------------------------------------
-# D. MODEL 3: INTERACTION ANALYSIS
-# ------------------------------------------------------------------------------
-
-fit_m3_interaction <- with(imp_data, 
-                           glmer(palliative_access ~ 
-                                   # Contextual & SES Factors
-                                   welfare_group +
-                                   # Micro-level Controls (Interaction terms included)
-                                   symptom_dummy*disease_trajectory + adl_eol +  
-                                   I(age/10) + female + hhsize + education + living_area + income_group + wealth_group + wave_death_factor +
-                                   # Random Intercept
-                                   (1 | country_lab), 
-                                 family = binomial,
-                                 control = glmer_opts_robust)
-)
-
-# Extract and display only interaction terms (p-values < 0.05 indicate effect modification)
-pool_interact <- pool(fit_m3_interaction)
-summary(pool_interact) %>% 
-  select(term, estimate, p.value) %>% 
-  filter(str_detect(term, ":")) 
-
-# ------------------------------------------------------------------------------
-# 8. EXPORT RESULTS & POOLED METRICS
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# A. HELPER FUNCTION: POOLED ICC CALCULATION
-# ------------------------------------------------------------------------------
-get_pooled_icc <- function(pooled_model) {
-  vars <- sapply(pooled_model$analyses, function(x) {
-    as.data.frame(VarCorr(x))[1, "vcov"]
-  })
-  mean_var <- mean(vars)
-  icc <- mean_var / (mean_var + (pi^2/3))
-  return(sprintf("%.2f", icc)) 
+# Extract country-level random variance (tau^2) and average across imputations
+get_pooled_tau2 <- function(pooled_model) {
+  tau2_vals <- sapply(pooled_model$analyses, function(x) as.data.frame(VarCorr(x))[1, "vcov"])
+  sprintf("%.3f", mean(tau2_vals)) 
 }
 
-# Compute ICCs
-icc_m1 <- get_pooled_icc(fit_m1_imp)
-icc_m2 <- get_pooled_icc(fit_m2_imp)
-
-# ------------------------------------------------------------------------------
-# B. DEFINITION OF VARIABLE LABELS
-# ------------------------------------------------------------------------------
+tau2_m1 <- get_pooled_tau2(fit_m1_imp)
+tau2_m2 <- get_pooled_tau2(fit_m2_imp)
+tau2_m3 <- get_pooled_tau2(fit_m3_imp)
+tau2_m4 <- get_pooled_tau2(fit_m4_imp)
 
 var_labels <- list(
-  # Dependent Variable
   palliative_access = "Access to Palliative Care",
-  
-  # Macro/Contextual Factors
-  ics_score = "Integration Capacity Score",
-  pc_coverage_score = "PC Specialised Services",
   welfare_group     = "Welfare Regime",
   living_area       = "Living Area",
-  
-  # Micro/Individual Factors
-  age               = "Age (per 10-year increase)", 
   "I(age/10)"       = "Age (per 10-year increase)",
   female            = "Gender: Female",
   education         = "Education Level",
   wealth_group      = "Household Wealth",
-  income_group      = "Household Income",
   hhsize            = "Household Size",
   adl_eol           = "EoL Difficulties in ADL",
-  "wave_death_factor" = "Wave of the Death",
-  
-  # Health Status
-  symptom_dummy              = "Symptom at EoL",
-  disability_status          = "Disability Status",
-  disease_trajectory         = "Cause of Death",
-  gds_score                  = "Global Development Score (GDS)",
-  gds_cat                    = "Global Development Score (categorical)"
+  symptom_dummy     = "Symptom at EoL",
+  disease_trajectory= "Cause of death",
+  disease_trajectory_no_stroke = "Cause of death (No Stroke)",
+  disease_trajectory_sens = "Cause of death (from PH)"
 )
-
-imp_data$disease_trajectory <- factor(
-  imp_data$disease_trajectory,
-  levels = c("1. Cancer", "2. Organ Failure"),
-  labels = c("Cancer", "Organ Failure")
-)
-
-# ------------------------------------------------------------------------------
-# C. HELPER FUNCTION: TABLE STANDARDIZATION
-# ------------------------------------------------------------------------------
 
 prepare_model_table <- function(model) {
-  tbl_regression(
-    model, 
-    exponentiate = TRUE,
-    label = var_labels
-  ) %>%
+  tbl_regression(model, exponentiate = TRUE, label = var_labels) %>%
     bold_labels() %>% 
-    
-    # Custom String Construction for "OR (CI)"
-    modify_table_body(~ .x %>% 
-                        mutate(
-                          # Assign position based on desired order
-                          order_id = match(variable),
-                          # Unlisted variables default to the bottom
-                          order_id = if_else(is.na(order_id), Inf, order_id)
-                        ) %>%
-                        mutate(
-                          label = case_when(
-                            variable == "disease_trajectory" & label == "1. Cancer" ~ "Cancer",
-                            variable == "disease_trajectory" & label == "2. Organ Failure" ~ "Organ Failure",
-                            TRUE ~ label
-                          )) %>% 
-                        mutate(
-                          est_txt = style_number(estimate, digits = 2),
-                          low_txt = style_number(conf.low, digits = 2),
-                          high_txt = style_number(conf.high, digits = 2),
-                          combined_str = paste0(est_txt, " (", low_txt, ", ", high_txt, ")"),
-                          estimate = ifelse(!is.na(estimate), combined_str, NA_character_)
-                        )
-    ) %>%
-    # Reset formatting to allow text string printing
-    modify_fmt_fun(estimate ~ function(x) x) %>%
-    # Cleanup
-    modify_column_hide(columns = c(conf.low, conf.high, p.value, est_txt, low_txt, high_txt)) %>%
     modify_header(estimate = "**OR (95% CI)**")
 }
 
-t1_ready <- prepare_model_table(fit_m1_imp)
-t2_ready <- prepare_model_table(fit_m2_imp)
-ts2_ready <- prepare_model_table(fit_m3_interaction)
+table_final_stepwise <- tbl_merge(
+  tbls = list(prepare_model_table(fit_m2_imp), prepare_model_table(fit_m3_imp), prepare_model_table(fit_m4_imp)),
+  tab_spanner = c("**Model 2 (Social)**", "**Model 3 (+ Clinical)**", "**Model 4 (+ Macro)**")
+) %>% bold_labels() 
 
-# ------------------------------------------------------------------------------
-# D. FINAL MERGED TABLE (Main Results)
-# ------------------------------------------------------------------------------
-
-table_final_comparison <- tbl_merge(
-  tbls = list(t1_ready, t2_ready),
-  tab_spanner = c("**Model 1**", "**Model 2**")
-) %>%
-  modify_fmt_fun(starts_with("estimate") ~ function(x) x) %>%
-  modify_table_body(~ .x %>% 
-                      mutate(across(starts_with("estimate"), as.character)) %>% 
-                      add_row(
-                        label = "ICC (Country)", 
-                        estimate_1 = icc_m1,
-                        estimate_2 = icc_m2,
-                        row_type = "label"
-                      )
+table_final_stepwise %>% 
+  as_gt() %>% 
+  gt::tab_source_note(
+    source_note = sprintf(
+      "Country-level Variance (\u03c4\u00b2): Model 1 (Null) = %s; Model 2 = %s; Model 3 = %s; Model 4 = %s. Note: ICC comparisons across nested logistic models are omitted due to latent scale rescaling artifacts.", 
+      tau2_m1, tau2_m2, tau2_m3, tau2_m4
+    )
   ) %>%
-  bold_labels() %>% 
-  modify_caption("**Table 2. Multilevel Logistic Regression: Determinants of Access to Palliative Care**")
+  gtsave(here("Revision", "Table2_Stepwise.docx"))
 
-# Print and Export Main Table
-print(table_final_comparison)
+tbl_merge(
+  tbls = list(prepare_model_table(fit_sub_under65), prepare_model_table(fit_sub_over65)), 
+  tab_spanner = c("**Age < 65**", "**Age >= 65**")
+) %>% bold_labels() %>% as_gt() %>% gtsave(here("Revision", "TableS3_AgeSubgroups.docx"))
 
-table_final_comparison %>%
-  as_gt() %>%
-  gtsave("Table2.docx")
+prepare_model_table(fit_sens_imp) %>% as_gt() %>% gtsave(here("Revision", "TableS1_Sensitivity.docx"))
+prepare_model_table(fit_interact_imp) %>% as_gt() %>% gtsave(here("Revision", "TableS2_Interaction.docx"))
 
-# Export Appendix Table
-ts2_ready %>%
-  as_gt() %>%
-  gt::tab_header(
-    title = md("**Appendix B. Interaction Analysis: Symptom Burden by Cause of Death**"),
-  ) %>%
-  gtsave("TableS2.docx")
+tbl_merge(
+  list(prepare_model_table(fit_m4_no_covid), prepare_model_table(fit_m4_no_stroke)), 
+  tab_spanner = c("**No Wave 9 (Covid)**", "**No Stroke**")
+) %>% as_gt() %>% gtsave(here("Revision", "TableS_Reviewer_Sensitivities.docx"))
 
 
 # ------------------------------------------------------------------------------
-# 9. VISUALIZATION OF REGRESSION RESULTS
+# 12. VISUALIZATION OF REGRESSION RESULTS
 # ------------------------------------------------------------------------------
-# Methodological Note:
-# While statistical inference (Section 6) relies on pooled estimates from all 5 
-# imputations using Rubin's rules, visualizations are generated using the first 
-# completed dataset (m=1). This is a standard procedure to ensure compatibility 
-# with plotting functions while maintaining representativeness of the coefficients.
-
-message(">>> Generating Plots...")
-
 df_plot <- complete(imp_data, 1)
+df_plot$living_area <- factor(df_plot$living_area, levels = c("Urban/City", "Town", "Rural", "Missing"))
 
-# Re-fitting Model 2 on the single dataset for 'sjPlot' compatibility
-m2_plot <- glmer(
-  palliative_access ~ 
-    welfare_group + disease_trajectory + adl_eol + symptom_dummy + income_group + wealth_group +
-    education + living_area + hhsize + 
-    I(age/10) + female + wave_death_factor + 
-    (1 | country_lab), 
-  data = df_plot, 
-  family = binomial,
-  control = glmerControl(optimizer = "bobyqa")
-)
-
-
-# Variable Label Mapping for Publication-Quality Figures
+# --- FIGURE 1: Forest Plot ---
 my_labels <- c(
-  # --- Socio-Demographics ---
-  "femaleFemale"                     = "Gender: F (ref: M)",
-  "I(age/10)"                        = "Age (per 10-year increase)",
-  "living_areaRural"                 = "Area: Rural (ref: Urban)",
-  "living_areaTown"                  = "Area: Town (ref: Urban)",
-  "living_areaMissing"               = "Area: Missing (ref: Urban)",
-  "educationMedium"                  = "Education: Medium (ref: Low)",
-  "educationHigh"                    = "Education: High (ref: Low)",
-  
-  # --- Socio-Economic Status ---
-  "wealth_groupHigh"                 = "Wealth: High (ref: Low)",
-  "wealth_groupMedium"               = "Wealth: Medium (ref: Low)",
-  "income_groupHigh"                 = "Income: High (ref: Low)",
-  "income_groupMedium"               = "Income: Medium (ref: Low)",
-  
-  # --- Health & Support ---
-  "symptom_dummyYes"                 = "Symptom Burden (EoL): Yes (ref: No)",
-  "hhsize"                           = "Household Size",
-  "adl_eol1"                         = "Difficulties in ADL (EoL): Yes (ref: No)",
+  "femaleFemale" = "Gender: F (ref: M)",
+  "I(age/10)" = "Age (per 10-year increase)",
+  "living_areaRural" = "Area: Rural (ref: Urban)",
+  "living_areaTown" = "Area: Town (ref: Urban)",
+  "living_areaMissing" = "Area: Missing (ref: Urban)",
+  "educationMedium" = "Education: Medium (ref: Low)",
+  "educationHigh" = "Education: High (ref: Low)",
+  "wealth_groupMedium" = "Wealth: Medium (ref: Low)",
+  "wealth_groupHigh" = "Wealth: High (ref: Low)",
+  "symptom_dummyYes" = "Symptom Burden (EoL): Yes (ref:No)",
+  "hhsize" = "Household Size",
+  "adl_eol1" = "Difficulties in ADL (EoL): Yes (ref: No)",
   "disease_trajectory2. Organ Failure" = "Cause of Death: Organ Failure (ref: Cancer)",
-  
-  # --- Macro Context (EAPC Atlas Groups) ---
-  "welfare_groupSouthern"            = "Welfare Group: Southern (ref: Nordic)",
-  "welfare_groupContinental"         = "Welfare Group: Continental (ref: Nordic)",
-  "welfare_groupEastern"             = "Welfare Group: Eastern (ref: Nordic)"
+  "welfare_groupContinental" = "Welfare Group: Continental (ref: Nordic)",
+  "welfare_groupSouthern" = "Welfare Group: Southern (ref: Nordic)",
+  "welfare_groupEastern" = "Welfare Group: Eastern (ref: Nordic)"
 )
 
-# --- FIGURE 1: FOREST PLOT (FIXED EFFECTS) ---
-# Objective: Visualize Odds Ratios (OR) and 95% Confidence Intervals for Model 2.
-p1_base <- plot_model(
-  m2_plot, 
-  type = "est", 
-  sort.est = TRUE,  
-  transform = "exp", 
-  show.values = FALSE,  
-  show.p = FALSE,       
-  # Exclude nuisance parameters (time fixed effects) from the visualization
-  rm.terms = c("wave_death_factor7", "wave_death_factor8", "wave_death_factor9",
-               "wave_death_factor[7-9]", "Intercept"), 
-  vline.color = "black",
-  colors = c("firebrick", "grey50", "#0072B2"),
-  title = "",
-  axis.title = "Odds Ratio (95% CI)"
-)
+df_res <- broom.mixed::tidy(m4_base, conf.int = TRUE, exponentiate = TRUE, effects = "fixed") %>% 
+  filter(!term %in% c("(Intercept)", "wave_death_factor8", "wave_death_factor9")) %>%
+  mutate(
+    sig_color = case_when(
+      p.value < 0.05 & estimate > 1 ~ "Positive Effect (p<0.05)",
+      p.value < 0.05 & estimate < 1 ~ "Negative Effect (p<0.05)",
+      TRUE ~ "Not Significant"
+    )
+  )
 
-# Apply styling and custom labels
-p1_final <- p1_base +
-  scale_x_discrete(labels = my_labels) +
+desired_order <- rev(c(
+  "disease_trajectory2. Organ Failure", "symptom_dummyYes", "adl_eol1",
+  "welfare_groupContinental", "welfare_groupSouthern", "welfare_groupEastern",
+  "educationMedium", "educationHigh", "wealth_groupMedium", "wealth_groupHigh",
+  "living_areaTown", "living_areaRural", "living_areaMissing", 
+  "I(age/10)", "femaleFemale", "hhsize"
+))
+
+df_res$term <- factor(df_res$term, levels = desired_order)
+
+p1_final <- ggplot(df_res, aes(x = estimate, y = term, color = sig_color)) +
+  geom_vline(xintercept = 1, linetype = "solid", color = "black") +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high), size = 0.5, linewidth = 1) +
+  scale_y_discrete(labels = function(x) my_labels[x]) +
+  scale_x_log10(breaks = c(0.1, 0.25, 0.5, 1, 2, 4, 8)) + 
   theme_minimal(base_size = 14) +
+  scale_color_manual(
+    name = "Significance", 
+    values = c("Negative Effect (p<0.05)" = "#D55E00", # Colorblind-friendly red/orange
+               "Positive Effect (p<0.05)" = "#0072B2", 
+               "Not Significant" = "grey50")
+  ) +
   theme(
     plot.title = element_text(face = "bold", size = 12),
-    axis.text.y = element_text(size = 11, color = "black"), 
-    axis.title.x = element_text(face = "bold", margin = margin(t = 10)),
+    legend.position = "bottom",
     panel.grid.minor = element_blank(),
-    panel.grid.major.y = element_line(linetype = "dotted")
+    axis.text.y = element_text(color = "black")
   ) +
-  geom_hline(yintercept = 1, linetype = "solid", color = "black") +
-  labs(y = "Odds Ratio (Log Scale)")
+  labs(y = "", x = "Odds Ratio (Log Scale)")
 
-print(p1_final)
-ggsave("Figure1.png", plot = p1_final, width = 10, height = 8)
+ggsave(here("Revision", "Figure1_Revised.png"), plot = p1_final, width = 10, height = 8)
 
-# --- FIGURE 2: CATERPILLAR PLOT (RANDOM EFFECTS) ---
-# Objective: Visualize the variation in palliative care access across countries (Level 2).
-p2 <- plot_model(m2_plot, type = "re", 
-                 title = " ",
-                 sort.est = TRUE, 
-                 grid = FALSE) +
-  geom_hline(yintercept = 1, linetype = "dashed", color = "red") +
-  theme_sjplot()
+# --- FIGURE 2: Caterpillar Plot (Random Effects) ---
+p2 <- plot_model(m4_base, type = "re", sort.est = TRUE, grid = FALSE, title = "") +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "red") + 
+  theme_sjplot(base_size = 12)
+ggsave(here("Revision", "Figure2.png"), plot = p2, width = 8, height = 6)
 
-print(p2)
-ggsave("Figure2.png", plot = p2, width = 8, height = 6)
+# --- FIGURE S1: Interaction Probabilities ---
+m_interact_viz <- glmer(
+  palliative_access ~ disease_trajectory * symptom_dummy + adl_eol + welfare_group + 
+    education + wealth_group + living_area + I(age/10) + female + hhsize + wave_death_factor + 
+    (1 | country_lab), data = df_plot, family = binomial, control = glmer_opts
+)
+
+p3 <- plot_model(
+  m_interact_viz, 
+  type = "pred", 
+  terms = c("disease_trajectory", "symptom_dummy"),
+  title = "", 
+  axis.title = c("Cause of Death", "Probability of Access"),
+  bias_correction = TRUE
+) + 
+  theme_minimal(base_size = 14) +
+  labs(color = "Symptom Burden", fill = "Symptom Burden")
+
+ggsave(here("Revision", "FigureS1.png"), plot = p3, width = 8, height = 6)
